@@ -106,6 +106,126 @@ gboolean cdemu_device_load_disc (CdemuDevice *self, gchar **filenames, GVariant 
 }
 
 /**********************************************************************\
+ *                    Recording state helpers                         *
+\**********************************************************************/
+/* Releases the disc and all recording-related state, but leaves the
+ * stored blank disc settings intact */
+static void cdemu_device_release_disc (CdemuDevice *self)
+{
+    if (self->priv->disc) {
+        g_object_unref(self->priv->disc);
+        self->priv->disc = NULL;
+    }
+
+    if (self->priv->open_track) {
+        g_object_unref(self->priv->open_track);
+        self->priv->open_track = NULL;
+    }
+
+    if (self->priv->open_session) {
+        g_object_unref(self->priv->open_session);
+        self->priv->open_session = NULL;
+    }
+
+    if (self->priv->image_writer) {
+        g_object_unref(self->priv->image_writer);
+        self->priv->image_writer = NULL;
+    }
+
+    if (self->priv->cue_entry) {
+        g_object_unref(self->priv->cue_entry);
+        self->priv->cue_entry = NULL;
+    }
+
+    if (self->priv->cue_sheet) {
+        g_object_unref(self->priv->cue_sheet);
+        self->priv->cue_sheet = NULL;
+    }
+
+    self->priv->disc_closed = FALSE;
+    self->priv->recordable_disc = FALSE;
+    self->priv->rewritable_disc = FALSE;
+    self->priv->num_written_sectors = 0;
+
+    if (self->priv->cdtext_packs) {
+        g_slist_free_full(self->priv->cdtext_packs, (GDestroyNotify)g_free);
+        self->priv->cdtext_packs = NULL;
+    }
+    for (guint i = 0; i < G_N_ELEMENTS(self->priv->num_cdtext_packs); i++) {
+        self->priv->num_cdtext_packs[i] = 0;
+    }
+}
+
+static void cdemu_device_clear_blank_settings (CdemuDevice *self)
+{
+    g_free(self->priv->blank_filename);
+    self->priv->blank_filename = NULL;
+
+    g_free(self->priv->blank_writer_id);
+    self->priv->blank_writer_id = NULL;
+
+    if (self->priv->blank_writer_parameters) {
+        g_hash_table_unref(self->priv->blank_writer_parameters);
+        self->priv->blank_writer_parameters = NULL;
+    }
+}
+
+/* Creates the image writer and an empty, writable disc, using the stored
+ * blank disc settings. Used both when creating a blank disc and when
+ * blanking a rewritable one. */
+static gboolean cdemu_device_setup_blank_disc (CdemuDevice *self, GError **error)
+{
+    gint medium_type = self->priv->blank_medium_type;
+
+    /* Create writer and attach our context to it */
+    self->priv->image_writer = mirage_create_writer(self->priv->blank_writer_id, error);
+    if (!self->priv->image_writer) {
+        return FALSE;
+    }
+    mirage_contextual_set_context(MIRAGE_CONTEXTUAL(self->priv->image_writer), self->priv->mirage_context);
+
+    /* Create blank disc */
+    self->priv->disc = g_object_new(MIRAGE_TYPE_DISC, NULL);
+    mirage_contextual_set_context(MIRAGE_CONTEXTUAL(self->priv->disc), self->priv->mirage_context);
+
+    /* Set filenames */
+    mirage_disc_set_filename(self->priv->disc, self->priv->blank_filename);
+
+    self->priv->recordable_disc = TRUE;
+    self->priv->rewritable_disc = (self->priv->blank_profile_index == ProfileIndex_CDRW);
+    self->priv->disc_closed = FALSE;
+
+    mirage_disc_set_medium_type(self->priv->disc, medium_type);
+    if (medium_type == MIRAGE_MEDIUM_CD) {
+        self->priv->medium_leadin = -11077;
+        mirage_disc_layout_set_start_sector(self->priv->disc, -150);
+    } else {
+        self->priv->medium_leadin = 0;
+        mirage_disc_layout_set_start_sector(self->priv->disc, 0);
+    }
+
+    /* Initialize image writer with this disc */
+    if (!mirage_writer_open_image(self->priv->image_writer, self->priv->disc, self->priv->blank_writer_parameters, error)) {
+        cdemu_device_release_disc(self);
+        return FALSE;
+    }
+
+    self->priv->num_written_sectors = 0;
+
+    self->priv->open_session = NULL;
+    self->priv->open_track = NULL;
+
+    /* Loading succeeded */
+    self->priv->loaded = TRUE;
+
+    /* Set profile */
+    cdemu_device_set_profile(self, self->priv->blank_profile_index);
+
+    return TRUE;
+}
+
+
+/**********************************************************************\
  *                         Create (blank) disc                        *
 \**********************************************************************/
 static gboolean cdemu_device_create_blank_disc_private (CdemuDevice *self, const gchar *filename, GVariant *options, GError **error)
@@ -113,7 +233,7 @@ static gboolean cdemu_device_create_blank_disc_private (CdemuDevice *self, const
     const gchar *writer_id = NULL;
     gint medium_type = MIRAGE_MEDIUM_CD;
     gint medium_capacity = 80 * 60 * 75; /* 80 min */
-    gint profile_index = ProfileIndex_NONE;
+    ProfileIndex profile_index = ProfileIndex_CDR;
 
     /* Well, we won't do anything if we're already loaded */
     if (self->priv->loaded) {
@@ -155,6 +275,16 @@ static gboolean cdemu_device_create_blank_disc_private (CdemuDevice *self, const
                 medium_type = MIRAGE_MEDIUM_CD;
                 medium_capacity = 99 * 60 * 75;
                 profile_index = ProfileIndex_CDR;
+            } else if (!g_ascii_strcasecmp(medium_string, "cdrw74")) {
+                /* 74-minute CD-RW (650 MB) */
+                medium_type = MIRAGE_MEDIUM_CD;
+                medium_capacity = 74 * 60 * 75;
+                profile_index = ProfileIndex_CDRW;
+            } else if (!g_ascii_strcasecmp(medium_string, "cdrw80")) {
+                /* 80-minute CD-RW (700 MB) */
+                medium_type = MIRAGE_MEDIUM_CD;
+                medium_capacity = 80 * 60 * 75;
+                profile_index = ProfileIndex_CDRW;
             } else if (!g_ascii_strcasecmp(medium_string, "dvd+r")) {
                 /* DVD+R Single-Layer */
                 medium_type = MIRAGE_MEDIUM_DVD;
@@ -190,61 +320,21 @@ static gboolean cdemu_device_create_blank_disc_private (CdemuDevice *self, const
         return FALSE;
     }
 
-    /* Create writer and attach our context to it */
-    self->priv->image_writer = mirage_create_writer(writer_id, error);
-    if (!self->priv->image_writer) {
-        g_hash_table_unref(writer_parameters);
-        return FALSE;
-    }
-    mirage_contextual_set_context(MIRAGE_CONTEXTUAL(self->priv->image_writer), self->priv->mirage_context);
-
-    /* Create blank disc */
-    self->priv->disc = g_object_new(MIRAGE_TYPE_DISC, NULL);
-    mirage_contextual_set_context(MIRAGE_CONTEXTUAL(self->priv->disc), self->priv->mirage_context);
-
-    /* Set filenames */
-    mirage_disc_set_filename(self->priv->disc, filename);
-
-    /* Emulate 80-min CD-R or DVD+R SL for now */
-    self->priv->recordable_disc = TRUE;
-    self->priv->rewritable_disc = FALSE;
-    self->priv->disc_closed = FALSE;
-
-    mirage_disc_set_medium_type(self->priv->disc, medium_type);
+    /* Store the settings; these are needed to re-create the disc when
+     * a rewritable disc is blanked */
+    cdemu_device_clear_blank_settings(self);
+    self->priv->blank_filename = g_strdup(filename);
+    self->priv->blank_writer_id = g_strdup(writer_id);
+    self->priv->blank_writer_parameters = writer_parameters; /* Take over the reference */
+    self->priv->blank_medium_type = medium_type;
+    self->priv->blank_profile_index = profile_index;
     self->priv->medium_capacity = medium_capacity;
-    if (medium_type == MIRAGE_MEDIUM_CD) {
-        self->priv->medium_leadin = -11077;
-        mirage_disc_layout_set_start_sector(self->priv->disc, -150);
-    } else {
-        self->priv->medium_leadin = 0;
-        mirage_disc_layout_set_start_sector(self->priv->disc, 0);
-    }
 
-    /* Initialize image writer with this disc */
-    if (!mirage_writer_open_image(self->priv->image_writer, self->priv->disc, writer_parameters, error)) {
-        g_object_unref(self->priv->disc);
-        self->priv->disc = NULL;
-
-        g_object_unref(self->priv->image_writer);
-        self->priv->image_writer = NULL;
-
-        g_hash_table_unref(writer_parameters);
-
+    /* Create the writer and the disc */
+    if (!cdemu_device_setup_blank_disc(self, error)) {
+        cdemu_device_clear_blank_settings(self);
         return FALSE;
     }
-    g_hash_table_unref(writer_parameters);
-
-
-    self->priv->num_written_sectors = 0;
-
-    self->priv->open_session = NULL;
-    self->priv->open_track = NULL;
-
-    /* Loading succeeded */
-    self->priv->loaded = TRUE;
-
-    /* Set profile */
-    cdemu_device_set_profile(self, profile_index);
 
     /* Set default recording mode */
     cdemu_device_recording_set_mode(self, 1); /* TAO */
@@ -273,6 +363,46 @@ gboolean cdemu_device_create_blank_disc (CdemuDevice *self, const gchar *filenam
 
 
 /**********************************************************************\
+ *                       Blank (rewritable) disc                      *
+\**********************************************************************/
+/* Erases the rewritable disc by discarding the current disc (and all
+ * recording state), and re-creating an empty one with the settings that
+ * were used to create the blank disc in the first place. The image file(s)
+ * written so far are left on the filesystem; they are overwritten when
+ * the disc is recorded again. */
+gboolean cdemu_device_blank_disc_private (CdemuDevice *self, GError **error)
+{
+    if (!self->priv->loaded || !self->priv->rewritable_disc || !self->priv->blank_writer_id) {
+        g_set_error(error, CDEMU_ERROR, CDEMU_ERROR_DAEMON_ERROR, Q_("Disc is not rewritable!"));
+        return FALSE;
+    }
+
+    CDEMU_DEBUG(self, DAEMON_DEBUG_RECORDING, "%s: blanking rewritable disc", __debug__);
+
+    /* Discard current disc and recording state */
+    cdemu_device_release_disc(self);
+    self->priv->loaded = FALSE;
+
+    /* Re-create empty disc */
+    if (!cdemu_device_setup_blank_disc(self, error)) {
+        /* We failed to re-create the disc; the best we can do is to act
+         * as if the medium was removed */
+        CDEMU_DEBUG(self, DAEMON_DEBUG_WARNING, "%s: failed to re-create blank disc!", __debug__);
+        cdemu_device_clear_blank_settings(self);
+        self->priv->media_event = MEDIA_EVENT_MEDIA_REMOVAL;
+        cdemu_device_set_profile(self, ProfileIndex_NONE);
+        g_signal_emit_by_name(self, "status-changed", NULL);
+        return FALSE;
+    }
+
+    /* Send notification */
+    g_signal_emit_by_name(self, "status-changed", NULL);
+
+    return TRUE;
+}
+
+
+/**********************************************************************\
  *                              Unload disc                           *
 \**********************************************************************/
 gboolean cdemu_device_unload_disc_private (CdemuDevice *self, GError **error)
@@ -286,52 +416,13 @@ gboolean cdemu_device_unload_disc_private (CdemuDevice *self, GError **error)
 
     /* Unload only if we're loaded */
     if (self->priv->loaded) {
-        /* Delete disc */
-        g_object_unref(self->priv->disc);
-        self->priv->disc = NULL;
+        /* Delete disc and clear burning emulation stuff */
+        cdemu_device_release_disc(self);
+        cdemu_device_clear_blank_settings(self);
 
         /* We're not loaded anymore, and media got changed */
         self->priv->loaded = FALSE;
         self->priv->media_event = MEDIA_EVENT_MEDIA_REMOVAL;
-
-        /* Clear burning emulation stuff */
-        if (self->priv->open_track) {
-            g_object_unref(self->priv->open_track);
-            self->priv->open_track = NULL;
-        }
-
-        if (self->priv->open_session) {
-            g_object_unref(self->priv->open_session);
-            self->priv->open_session = NULL;
-        }
-
-        if (self->priv->image_writer) {
-            g_object_unref(self->priv->image_writer);
-            self->priv->image_writer = NULL;
-        }
-
-        if (self->priv->cue_entry) {
-            g_object_unref(self->priv->cue_entry);
-            self->priv->cue_entry = NULL;
-        }
-
-        if (self->priv->cue_sheet) {
-            g_object_unref(self->priv->cue_sheet);
-            self->priv->cue_sheet = NULL;
-        }
-
-        self->priv->disc_closed = FALSE;
-        self->priv->recordable_disc = FALSE;
-        self->priv->rewritable_disc = FALSE;
-        self->priv->num_written_sectors = 0;
-
-        if (self->priv->cdtext_packs) {
-            g_slist_free_full(self->priv->cdtext_packs, (GDestroyNotify)g_free);
-            self->priv->cdtext_packs = NULL;
-        }
-        for (guint i = 0; i < G_N_ELEMENTS(self->priv->num_cdtext_packs); i++) {
-            self->priv->num_cdtext_packs[i] = 0;
-        }
 
         /* Current profile: None */
         cdemu_device_set_profile(self, ProfileIndex_NONE);

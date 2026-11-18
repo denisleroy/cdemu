@@ -65,6 +65,7 @@ typedef enum
     ProfileIndex_NONE = -1,
     ProfileIndex_CDROM,
     ProfileIndex_CDR,
+    ProfileIndex_CDRW,
     ProfileIndex_DVDROM,
     ProfileIndex_DVDPLUSR,
     ProfileIndex_BDROM,
@@ -439,6 +440,31 @@ struct Feature_0x002D
     guint16 data_type_supported;
 };
 
+/* CD-RW Media Write Support Feature */
+struct Feature_0x0037
+{
+    guint16 code;
+
+#if G_BYTE_ORDER == G_BIG_ENDIAN
+    guint8 reserved1 : 2;
+    guint8 ver : 4;
+    guint8 per : 1;
+    guint8 cur : 1;
+#else
+    guint8 cur : 1;
+    guint8 per : 1;
+    guint8 ver : 4;
+    guint8 reserved1 : 2;
+#endif
+
+    guint8 length;
+
+    guint8 reserved2;
+    guint8 subtype_support; /* Bitmap of supported CD-RW media sub-types */
+    guint8 reserved3[2];
+};
+
+
 /* BD Read Feature */
 struct Feature_0x0040
 {
@@ -653,6 +679,7 @@ typedef enum
     PROFILE_NONE = 0x0000,
     PROFILE_CDROM = 0x0008,
     PROFILE_CDR = 0x0009,
+    PROFILE_CDRW = 0x000A,
     PROFILE_DVDROM = 0x0010,
     PROFILE_DVDPLUSR = 0x001B,
     PROFILE_BDROM = 0x0040,

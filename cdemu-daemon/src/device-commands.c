@@ -164,6 +164,60 @@ static gint read_sector_data (MirageSector *sector, MirageDisc *disc, gint addre
 /**********************************************************************\
  *                     Packet command implementations                 *
 \**********************************************************************/
+/* BLANK */
+static gboolean command_blank (CdemuDevice *self, const guint8 *raw_cdb)
+{
+    struct BLANK_CDB *cdb = (struct BLANK_CDB *)raw_cdb;
+
+    CDEMU_DEBUG(self, DAEMON_DEBUG_MMC, "%s: blanking type: %d, immed: %d, start address/track: 0x%X", __debug__, cdb->blanking, cdb->immed, GUINT32_FROM_BE(cdb->start));
+
+    /* Medium must be present */
+    if (!self->priv->loaded) {
+        CDEMU_DEBUG(self, DAEMON_DEBUG_MMC, "%s: medium not present", __debug__);
+        cdemu_device_write_sense(self, NOT_READY, MEDIUM_NOT_PRESENT);
+        return FALSE;
+    }
+
+    /* ... and it must be erasable */
+    if (!self->priv->rewritable_disc) {
+        CDEMU_DEBUG(self, DAEMON_DEBUG_MMC, "%s: medium is not erasable", __debug__);
+        cdemu_device_write_sense(self, ILLEGAL_REQUEST, INCOMPATIBLE_MEDIUM_INSTALLED);
+        return FALSE;
+    }
+
+    switch (cdb->blanking) {
+        case 0x00: /* Blank the disc */
+        case 0x01: { /* Minimally blank the disc */
+            /* A minimal blank erases only PMA, TOC and the pregap of the
+             * first track, but since the medium appears blank to the host
+             * afterwards, we treat both the same way and discard the
+             * whole disc. */
+            GError *local_error = NULL;
+
+            CDEMU_DEBUG(self, DAEMON_DEBUG_MMC, "%s: %s blank", __debug__, cdb->blanking == 0x00 ? "full" : "minimal");
+
+            if (!cdemu_device_blank_disc_private(self, &local_error)) {
+                CDEMU_DEBUG(self, DAEMON_DEBUG_WARNING, "%s: failed to blank disc: %s", __debug__, local_error->message);
+                g_error_free(local_error);
+                cdemu_device_write_sense(self, MEDIUM_ERROR, ERASE_FAILURE);
+                return FALSE;
+            }
+
+            break;
+        }
+        default: {
+            /* Blank track (0x02), unreserve track (0x03), blank track
+             * tail (0x04), unclose last session (0x05) and blank session
+             * (0x06) are optional, and not supported (yet) */
+            CDEMU_DEBUG(self, DAEMON_DEBUG_MMC, "%s: unsupported blanking type: %d", __debug__, cdb->blanking);
+            cdemu_device_write_sense(self, ILLEGAL_REQUEST, INVALID_FIELD_IN_CDB);
+            return FALSE;
+        }
+    }
+
+    return TRUE;
+}
+
 /* CLOSE TRACK/SESSION */
 static gboolean command_close_track_session (CdemuDevice *self, const guint8 *raw_cdb)
 {
@@ -2179,7 +2233,7 @@ static gboolean command_read_toc_pma_atip (CdemuDevice *self, const guint8 *raw_
 
                 ret_descriptor->one2 = 1;
                 ret_descriptor->disc_type = self->priv->rewritable_disc ? 1 : 0; /* CD-R: 0, CD-RW: 1 */
-                ret_descriptor->disc_subtype = 0x3; /* Copied from real CD-R */
+                ret_descriptor->disc_subtype = self->priv->rewritable_disc ? 0x1 : 0x3; /* CD-RW: high speed; CD-R: copied from real CD-R */
 
                 /* Leadin start; copied from real CD-R */
                 ret_descriptor->leadin_start_m = 0x61;
@@ -2764,6 +2818,12 @@ gint cdemu_device_execute_command (CdemuDevice *self, const guint8 *cdb)
         PacketCommand cmd;
         gboolean interrupt_audio_play;
     } packet_commands[] = {
+        {
+            "BLANK",
+            command_blank,
+            BLANK,
+            TRUE,
+        },
         {
             "CLOSE TRACK/SESSION",
             command_close_track_session,

@@ -114,6 +114,14 @@ struct _CdemuDevicePrivate
     gint medium_leadin;
     gboolean recordable_disc;
     gboolean rewritable_disc;
+
+    /* Blank disc creation settings; kept around so that a rewritable
+     * disc can be re-created when it is blanked */
+    gchar *blank_filename;
+    gchar *blank_writer_id;
+    GHashTable *blank_writer_parameters;
+    gint blank_medium_type;
+    ProfileIndex blank_profile_index;
     GList *write_descriptors;
 
     gint num_written_sectors;
@@ -187,6 +195,7 @@ void cdemu_device_write_sense (CdemuDevice *self, SenseKey sense_key, guint16 as
 
 /* Load/unload */
 gboolean cdemu_device_unload_disc_private (CdemuDevice *self, GError **error);
+gboolean cdemu_device_blank_disc_private (CdemuDevice *self, GError **error);
 
 /* Mode pages */
 gpointer cdemu_device_get_mode_page (CdemuDevice *self, gint page, ModePageType type);

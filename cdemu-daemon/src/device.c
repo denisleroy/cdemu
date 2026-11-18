@@ -365,6 +365,10 @@ static void cdemu_device_init (CdemuDevice *self)
     self->priv->image_writer = NULL;
     self->priv->recording = NULL;
 
+    self->priv->blank_filename = NULL;
+    self->priv->blank_writer_id = NULL;
+    self->priv->blank_writer_parameters = NULL;
+
     self->priv->cdtext_packs = NULL;
     for (guint i = 0; i < G_N_ELEMENTS(self->priv->num_cdtext_packs); i++) {
         self->priv->num_cdtext_packs[i] = 0;

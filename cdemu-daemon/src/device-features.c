@@ -104,6 +104,7 @@ void cdemu_device_features_init (CdemuDevice *self)
 
         feature->profiles[ProfileIndex_CDROM].profile = GUINT16_TO_BE(PROFILE_CDROM);
         feature->profiles[ProfileIndex_CDR].profile = GUINT16_TO_BE(PROFILE_CDR);
+        feature->profiles[ProfileIndex_CDRW].profile = GUINT16_TO_BE(PROFILE_CDRW);
         feature->profiles[ProfileIndex_DVDROM].profile = GUINT16_TO_BE(PROFILE_DVDROM);
         feature->profiles[ProfileIndex_DVDPLUSR].profile = GUINT16_TO_BE(PROFILE_DVDPLUSR);
         feature->profiles[ProfileIndex_BDROM].profile = GUINT16_TO_BE(PROFILE_BDROM);
@@ -256,6 +257,19 @@ void cdemu_device_features_init (CdemuDevice *self)
         feature->rw_subcode = 1;
 
         feature->data_type_supported = 0xFFFF; /* Support all */
+    }
+    self->priv->features_list = append_feature(self->priv->features_list, general_feature);
+
+    /* Feature 0x0037: CD-RW Media Write Support Feature */
+    /* IMPLEMENTATION NOTE: non-persistent; version set to 0x00 as per MMC5 */
+    general_feature = initialize_feature(0x0037, sizeof(struct Feature_0x0037));
+    if (general_feature) {
+        struct Feature_0x0037 *feature = (struct Feature_0x0037 *)general_feature;
+
+        feature->ver = 0x00;
+
+        /* Sub-types 0 (standard speed), 1 (high speed) and 2 (ultra speed) */
+        feature->subtype_support = 0x07;
     }
     self->priv->features_list = append_feature(self->priv->features_list, general_feature);
 
@@ -471,7 +485,8 @@ static void cdemu_device_set_write_speed_descriptors (CdemuDevice *self, Profile
 
     switch (profile_index) {
         case ProfileIndex_CDROM:
-        case ProfileIndex_CDR: {
+        case ProfileIndex_CDR:
+        case ProfileIndex_CDRW: {
             descriptors = WriteDescriptors_CD;
             num_descriptors = G_N_ELEMENTS(WriteDescriptors_CD);
             break;
@@ -572,6 +587,22 @@ static const guint32 ActiveFeatures_CDR[] =
     0x001E, /* CD Read */
     0x0021, /* Incremental Streaming Writable */
     0x002D, /* CD Track at Once */
+    0x0103, /* CD External Audio Play */
+    0x0107, /* Real Time Streaming */
+};
+
+static const guint32 ActiveFeatures_CDRW[] =
+{
+    /* 0x0000: Profile List; persistent */
+    /* 0x0001: Core; persistent */
+    /* 0x0002: Morphing; persistent */
+    /* 0x0003: Removable Medium; persistent */
+    0x0010, /* Random Readable */
+    0x001D, /* Multi-read */
+    0x001E, /* CD Read */
+    0x0021, /* Incremental Streaming Writable */
+    0x002D, /* CD Track at Once */
+    0x0037, /* CD-RW Media Write Support */
     0x0103, /* CD External Audio Play */
     0x0107, /* Real Time Streaming */
 };
@@ -685,6 +716,16 @@ void cdemu_device_set_profile (CdemuDevice *self, ProfileIndex profile_index)
             cdemu_device_set_current_features(self, ActiveFeatures_CDR, G_N_ELEMENTS(ActiveFeatures_CDR));
             /* Set 'current bit' on profiles */
             f_0x0000->profiles[ProfileIndex_CDR].cur = 1;
+            f_0x0000->profiles[ProfileIndex_CDROM].cur = 1;
+            break;
+        }
+        case ProfileIndex_CDRW: {
+            /* Current profile */
+            self->priv->current_profile = PROFILE_CDRW;
+            /* Current features */
+            cdemu_device_set_current_features(self, ActiveFeatures_CDRW, G_N_ELEMENTS(ActiveFeatures_CDRW));
+            /* Set 'current bit' on profiles */
+            f_0x0000->profiles[ProfileIndex_CDRW].cur = 1;
             f_0x0000->profiles[ProfileIndex_CDROM].cur = 1;
             break;
         }

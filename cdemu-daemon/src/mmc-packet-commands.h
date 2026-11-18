@@ -107,7 +107,7 @@ struct BLANK_CDB
     guint8 reserved1 : 3;
 #endif
 
-    guint32 start[4];
+    guint32 start;
 
     guint8 reserved3[5];
 

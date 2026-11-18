@@ -380,7 +380,7 @@ class cmd_create_blank:
             "--medium-type",
             type=str,
             nargs="?",
-            choices=['cdr74', 'cdr80', 'cdr90', 'cdr99', 'dvd+r', 'bdr'],
+            choices=['cdr74', 'cdr80', 'cdr90', 'cdr99', 'cdrw74', 'cdrw80', 'dvd+r', 'bdr'],
             help=_("medium type"),
         )
         parser.add_argument(

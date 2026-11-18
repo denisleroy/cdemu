@@ -406,7 +406,10 @@ control the daemon:
                 + "cdr80": CD-R 80 min (700 MB)
                 + "cdr90": CD-R 90 min (800 MB)
                 + "cdr99": CD-R 99 min (900 MB)
+                + "cdrw74": CD-RW 74 min (650 MB)
+                + "cdrw80": CD-RW 80 min (700 MB)
                 + "dvd+r": DVD+R, Single-Layer
+                + "bdr": BD-R, Single-Layer
         Additionally, the parameters from writer's parameter sheet may
         be passed, but they need to be prefixed with "writer.", i.e.:
             - "writer.writer_parameter_id": parameter value

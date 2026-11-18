@@ -1445,6 +1445,8 @@ class gCDEMuCreateBlankImageDialog(Gtk.Dialog):
         liststore.append(("CD-R 80 min (700 MB)", "cdr80"))
         liststore.append(("CD-R 90 min (800 MB)", "cdr90"))
         liststore.append(("CD-R 99 min (900 MB)", "cdr99"))
+        liststore.append(("CD-RW 74 min (650 MB)", "cdrw74"))
+        liststore.append(("CD-RW 80 min (700 MB)", "cdrw80"))
         liststore.append(("DVD+R SL", "dvd+r"))
         liststore.append(("BD-R SL", "bdr"))
 

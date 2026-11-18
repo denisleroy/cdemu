@@ -107,7 +107,9 @@ to load the image into the first empty device it finds (provided there is one av
 provided. Other valid options are:
 
 .B --medium-type <type>
-Sets the blank medium type. Valid values are: cdr74, cdr80, cdr90, cdr99 and dvd+r.
+Sets the blank medium type. Valid values are: cdr74, cdr80, cdr90, cdr99, cdrw74, cdrw80, dvd+r and bdr.
+The cdrw74 and cdrw80 types emulate rewritable media, which can be erased using the
+BLANK command (e.g., \fIcdrecord blank=fast\fR).
 
 .B --param="writer.parameter_id=parameter_value"
 Allows user to pass additional image writer parameters. \fIparameter_id\fR must
