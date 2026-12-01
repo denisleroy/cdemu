@@ -72,6 +72,9 @@ struct _CdemuDevicePrivate
     gboolean locked;
     /* Media changed flag */
     gint media_event;
+    /* Report media event only via GET EVENT STATUS NOTIFICATION, but
+     * not as UNIT ATTENTION (used when recording changes the layout) */
+    gboolean media_event_no_unit_attention;
 
     /* Last accessed sector */
     gint current_address;

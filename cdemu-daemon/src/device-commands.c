@@ -1419,7 +1419,9 @@ static gboolean command_read_disc_information (CdemuDevice *self, const guint8 *
 
             /* Initialize some of the variables */
             num_sessions = mirage_disc_get_number_of_sessions(self->priv->disc);
-            num_sessions = num_sessions + !self->priv->disc_closed; /* Unless disc is closed, there's always an additional incomplete/empty session */
+            if (!self->priv->disc_closed && !self->priv->open_session) {
+                num_sessions++; /* Unless disc is closed, there's always an additional empty session (unless the incomplete session is already on the disc) */
+            }
 
             /* First session */
             MirageSession *session;
@@ -1437,9 +1439,23 @@ static gboolean command_read_disc_information (CdemuDevice *self, const guint8 *
 
             /* Last session */
             if (self->priv->recordable_disc && !self->priv->disc_closed) {
-                /* Recordable, non-closed disc */
+                /* Recordable, non-closed disc; for empty or incomplete
+                 * last session, the last track in last session is the
+                 * invisible/incomplete track: either the track that is
+                 * being recorded, or the one after the last recorded track */
+                first_track_in_last_session = last_track_in_last_session = mirage_disc_layout_get_first_track(self->priv->disc) + mirage_disc_get_number_of_tracks(self->priv->disc) - (self->priv->open_track ? 1 : 0);
+
                 if (!self->priv->open_session) {
                     last_session_status = 0x00; /* Empty */
+
+                    /* Lead-in of the empty session; the gap between
+                     * previous session's data and the next session's
+                     * pregap is accounted for in previous session's
+                     * lead-out length, and lead-in comprises the last
+                     * 4500 sectors of it */
+                    if (mirage_disc_get_number_of_sessions(self->priv->disc) && mirage_disc_get_medium_type(self->priv->disc) == MIRAGE_MEDIUM_CD) {
+                        last_session_leadin = mirage_disc_layout_get_start_sector(self->priv->disc) + mirage_disc_layout_get_length(self->priv->disc) - 4500;
+                    }
                 } else {
                     last_session_status = 0x01; /* Incomplete */
 
@@ -1461,11 +1477,14 @@ static gboolean command_read_disc_information (CdemuDevice *self, const guint8 *
                     g_object_unref(track);
                 }
 
-                /* Last track in last session */
-                track = mirage_session_get_track_by_index(session, -1, NULL);
-                if (track) {
-                    last_track_in_last_session = mirage_track_layout_get_track_number(track);
-                    g_object_unref(track);
+                /* Last track in last session (for incomplete session,
+                 * this is the invisible track, already set above) */
+                if (last_session_status != 0x01) {
+                    track = mirage_session_get_track_by_index(session, -1, NULL);
+                    if (track) {
+                        last_track_in_last_session = mirage_track_layout_get_track_number(track);
+                        g_object_unref(track);
+                    }
                 }
 
                 /* Lead-in of last session */
@@ -1473,6 +1492,12 @@ static gboolean command_read_disc_information (CdemuDevice *self, const guint8 *
                     track = mirage_session_get_track_by_number(session, MIRAGE_TRACK_LEADIN, NULL);
                     if (track) {
                         last_session_leadin = mirage_track_layout_get_start_sector(track);
+                        /* Lead-in of non-first sessions is usually
+                         * accounted for in the lead-out of previous
+                         * session (as the last 4500 sectors) */
+                        if (!mirage_track_layout_get_length(track) && mirage_disc_get_medium_type(self->priv->disc) == MIRAGE_MEDIUM_CD) {
+                            last_session_leadin -= 4500;
+                        }
                         g_object_unref(track);
                     }
                 } else {
@@ -2132,9 +2157,11 @@ static gboolean command_read_toc_pma_atip (CdemuDevice *self, const guint8 *raw_
                         g_object_unref(cur_track);
                     }
 
-                    /* If we're dealing with multisession disc, it'd probably be
-                     * a good idea to come up with B0 descriptors... */
-                    if (num_sessions > 1) {
+                    /* If we're dealing with multisession disc (or an appendable
+                     * one), it'd probably be a good idea to come up with B0
+                     * descriptors... */
+                    gboolean appendable = self->priv->recordable_disc && !self->priv->disc_closed;
+                    if (num_sessions > 1 || appendable) {
                         gint leadout_length;
                         CDEMU_DEBUG(self, DAEMON_DEBUG_MMC, "%s: multisession disc; cooking up a B0 descriptor for session %i!", __debug__, session_number);
 
@@ -2146,8 +2173,10 @@ static gboolean command_read_toc_pma_atip (CdemuDevice *self, const guint8 *raw_
                         ret_desc->point = 0xB0;
 
                         /* If this is last session, we set MSF to 0xFF, indicating
-                         * disc is closed */
-                        if (session_number < num_sessions) {
+                         * disc is closed; otherwise, we point to the start of the
+                         * next session's program area (the gap between sessions
+                         * is accounted for in session's lead-out length) */
+                        if (i < num_sessions - 1 || appendable) {
                             mirage_helper_lba2msf(leadout_start + leadout_length, TRUE, &ret_desc->min, &ret_desc->sec, &ret_desc->frame);
                         } else {
                             ret_desc->min = 0xFF;
@@ -2415,8 +2444,11 @@ static gboolean command_read_track_information (CdemuDevice *self, const guint8 
         g_object_unref(track);
     } else if (return_empty_track) {
         /* Return information for next empty track */
-        track_number = mirage_disc_get_number_of_tracks(disc) + 1;
-        session_number = mirage_disc_get_number_of_sessions(disc) + 1;
+        track_number = mirage_disc_layout_get_first_track(disc) + mirage_disc_get_number_of_tracks(disc);
+        session_number = mirage_disc_layout_get_first_session(disc) + mirage_disc_get_number_of_sessions(disc);
+        if (self->priv->open_session) {
+            session_number--; /* Incomplete session is already part of the disc layout */
+        }
         data_mode = 0x01;
         track_mode = 0x07;
 
@@ -2754,7 +2786,7 @@ static gboolean command_test_unit_ready (CdemuDevice *self, const guint8 *raw_cd
     /* SCSI requires us to report UNIT ATTENTION with NOT READY TO READY CHANGE,
      * MEDIUM MAY HAVE CHANGED whenever medium changes... this is required for
      * linux SCSI layer to set medium block size properly upon disc insertion */
-    if (self->priv->media_event == MEDIA_EVENT_NEW_MEDIA) {
+    if (self->priv->media_event == MEDIA_EVENT_NEW_MEDIA && !self->priv->media_event_no_unit_attention) {
         CDEMU_DEBUG(self, DAEMON_DEBUG_MMC, "%s: reporting media changed", __debug__);
         self->priv->media_event = MEDIA_EVENT_NOCHANGE;
         cdemu_device_write_sense(self, UNIT_ATTENTION, NOT_READY_TO_READY_CHANGE_MEDIUM_MAY_HAVE_CHANGED);

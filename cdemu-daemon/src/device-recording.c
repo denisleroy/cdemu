@@ -98,7 +98,12 @@ static gboolean cdemu_device_recording_close_session (CdemuDevice *self)
     if (self->priv->open_session) {
         const struct ModePage_0x05 *p_0x05 = cdemu_device_get_mode_page(self, 0x05, MODE_PAGE_CURRENT);
 
-        CDEMU_DEBUG(self, DAEMON_DEBUG_RECORDING, "%s: closing session", __debug__);
+        /* Multi-session field: 00b = no B0 pointer, next session not
+         * allowed; 01b = B0 pointer set to FF:FF:FF, next session not
+         * allowed; 11b = next session allowed */
+        gboolean next_session_allowed = (p_0x05->multisession == 0x03);
+
+        CDEMU_DEBUG(self, DAEMON_DEBUG_RECORDING, "%s: closing session (multi-session field: %d)", __debug__, p_0x05->multisession);
 
         /* If we have an open track, close it */
         if (self->priv->open_track) {
@@ -156,18 +161,43 @@ static gboolean cdemu_device_recording_close_session (CdemuDevice *self)
             }
         }
 
+        /* If the disc is left open for another session, account for the
+         * gap between this session's data and the next session's data
+         * area: lead-out of this session (6750 sectors for the first
+         * session, 2250 for subsequent ones) plus lead-in of the next
+         * session (4500 sectors). Following the convention used by the
+         * libMirage image parsers, the whole gap is stored as the length
+         * of this session's lead-out; the next session then starts with
+         * a 150-sector pregap, same as the first one. */
+        if (next_session_allowed && mirage_disc_get_medium_type(self->priv->disc) == MIRAGE_MEDIUM_CD) {
+            gint leadout_length = (mirage_session_layout_get_session_number(self->priv->open_session) == mirage_disc_layout_get_first_session(self->priv->disc)) ? 6750 + 4500 : 2250 + 4500;
+            CDEMU_DEBUG(self, DAEMON_DEBUG_RECORDING, "%s: disc left open; setting session lead-out length (incl. next session lead-in) to %d sectors", __debug__, leadout_length);
+            mirage_session_set_leadout_length(self->priv->open_session, leadout_length);
+        }
+
         /* Release the reference we hold */
         g_object_unref(self->priv->open_session);
         self->priv->open_session = NULL;
 
         /* Should we finalize the disc, as well? */
-        if (!p_0x05->multisession) {
+        if (!next_session_allowed) {
             self->priv->disc_closed = TRUE;
 
             mirage_writer_finalize_image(self->priv->image_writer, self->priv->disc, NULL);
 
             /* Send notification */
             g_signal_emit_by_name(self, "status-changed", NULL);
+        }
+
+        /* The medium's layout (TOC, capacity) has changed; report it
+         * as a media event, so that the host (e.g., the kernel's sr
+         * driver, which caches capacity and multi-session offset)
+         * re-reads it. Do not report it as UNIT ATTENTION, though, so
+         * that it is not consumed by the recording application (and
+         * does not interfere with it). */
+        if (self->priv->media_event == MEDIA_EVENT_NOCHANGE) {
+            self->priv->media_event = MEDIA_EVENT_NEW_MEDIA;
+            self->priv->media_event_no_unit_attention = TRUE;
         }
 
         self->priv->num_written_sectors = 0; /* Reset */
@@ -957,8 +987,9 @@ static gboolean cdemu_device_sao_recording_write_sectors (CdemuDevice *self, gin
     for (gint address = start_address; address < start_address + num_sectors; address++) {
         CDEMU_DEBUG(self, DAEMON_DEBUG_RECORDING, "%s: sector %d", __debug__, address);
 
-        /* In RAW SAO mode, the host sends us lead-in */
-        if (address < -150 && self->priv->sao_leadin_format & 0xC0) {
+        /* In RAW SAO mode, the host sends us lead-in (which precedes
+         * the session's first pregap) */
+        if (address < mirage_session_layout_get_start_sector(self->priv->cue_sheet) && self->priv->sao_leadin_format & 0xC0) {
             CDEMU_DEBUG(self, DAEMON_DEBUG_RECORDING, "%s: lead-in sector for RAW SAO", __debug__);
 
             main_format_ptr = sao_main_formats_find(self->priv->sao_leadin_format);
@@ -1201,11 +1232,24 @@ gboolean cdemu_device_sao_recording_parse_cue_sheet (CdemuDevice *self, const gu
 
         MirageTrack *track = mirage_session_get_track_by_number(self->priv->cue_sheet, tno, NULL);
         if (!track) {
+            /* Tracks must be numbered consecutively, starting with the
+             * first track number of the session being recorded (i.e.,
+             * continuing the numbering of tracks already on the disc) */
+            gint expected_tno = first_track + mirage_session_get_number_of_tracks(self->priv->cue_sheet);
+            if (tno != expected_tno || tno > 99) {
+                CDEMU_DEBUG(self, DAEMON_DEBUG_WARNING, "%s: invalid TNO %d in CUE sheet entry #%d (expected %d)!", __debug__, tno, i, expected_tno);
+                goto invalid_cue_sheet;
+            }
+
             CDEMU_DEBUG(self, DAEMON_DEBUG_RECORDING, "%s: creating track #%d", __debug__, tno);
 
             /* Create track entry */
             track = g_object_new(MIRAGE_TYPE_TRACK, NULL);
-            mirage_session_add_track_by_number(self->priv->cue_sheet, tno, track, NULL);
+            if (!mirage_session_add_track_by_number(self->priv->cue_sheet, tno, track, NULL)) {
+                CDEMU_DEBUG(self, DAEMON_DEBUG_WARNING, "%s: failed to add track #%d to CUE sheet model!", __debug__, tno);
+                g_object_unref(track);
+                goto invalid_cue_sheet;
+            }
 
             /* Set track flags from CTL */
             mirage_track_set_ctl(track, ctl);
@@ -1265,6 +1309,15 @@ gboolean cdemu_device_sao_recording_parse_cue_sheet (CdemuDevice *self, const gu
             CDEMU_DEBUG(self, DAEMON_DEBUG_RECORDING, "%s: track #%d index #%d has length of %d sectors; data format: %02hX", __debug__, tno, idx, (last_address - address), cue_entry[3]);
 
             MirageTrack *track = mirage_session_get_track_by_number(self->priv->cue_sheet, tno, NULL);
+            if (!track) {
+                CDEMU_DEBUG(self, DAEMON_DEBUG_WARNING, "%s: track #%d not found in CUE sheet model!", __debug__, tno);
+                goto invalid_cue_sheet;
+            }
+            if (last_address < address) {
+                CDEMU_DEBUG(self, DAEMON_DEBUG_WARNING, "%s: addresses in CUE sheet are not increasing (track #%d index #%d)!", __debug__, tno, idx);
+                g_object_unref(track);
+                goto invalid_cue_sheet;
+            }
 
             MirageFragment *fragment = g_object_new(MIRAGE_TYPE_FRAGMENT, NULL);
             mirage_fragment_set_length(fragment, last_address - address);
@@ -1280,6 +1333,13 @@ gboolean cdemu_device_sao_recording_parse_cue_sheet (CdemuDevice *self, const gu
             g_object_unref(track);
         }
         last_address = address;
+    }
+
+    /* The first track must start (with its pregap) at the beginning of
+     * the session that is about to be recorded */
+    if (last_address != start_sector) {
+        CDEMU_DEBUG(self, DAEMON_DEBUG_WARNING, "%s: CUE sheet starts at address %d, but session starts at address %d!", __debug__, last_address, start_sector);
+        goto invalid_cue_sheet;
     }
 
     /* Final pass: ISRC, MCN and indices */
@@ -1300,6 +1360,10 @@ gboolean cdemu_device_sao_recording_parse_cue_sheet (CdemuDevice *self, const gu
                 CDEMU_DEBUG(self, DAEMON_DEBUG_RECORDING, "%s: adding track #%d, index #%d", __debug__, tno, idx);
 
                 MirageTrack *track = mirage_session_get_track_by_number(self->priv->cue_sheet, tno, NULL);
+                if (!track) {
+                    CDEMU_DEBUG(self, DAEMON_DEBUG_WARNING, "%s: track #%d not found in CUE sheet model!", __debug__, tno);
+                    goto invalid_cue_sheet;
+                }
                 mirage_track_add_index(track, address - last_address, NULL);
                 g_object_unref(track);
             }
@@ -1331,8 +1395,12 @@ gboolean cdemu_device_sao_recording_parse_cue_sheet (CdemuDevice *self, const gu
                 CDEMU_DEBUG(self, DAEMON_DEBUG_RECORDING, "%s: ISRC for track #%d: %s", __debug__, cue_entry[1], isrc);
 
                 MirageTrack *track = mirage_session_get_track_by_number(self->priv->cue_sheet, tno, NULL);
-                mirage_track_set_isrc(track, isrc);
-                g_object_unref(track);
+                if (track) {
+                    mirage_track_set_isrc(track, isrc);
+                    g_object_unref(track);
+                } else {
+                    CDEMU_DEBUG(self, DAEMON_DEBUG_WARNING, "%s: ISRC for unknown track #%d; ignoring!", __debug__, tno);
+                }
 
                 g_free(isrc);
             }
@@ -1360,6 +1428,14 @@ gboolean cdemu_device_sao_recording_parse_cue_sheet (CdemuDevice *self, const gu
     }
 
     return TRUE;
+
+invalid_cue_sheet:
+    /* Discard the partially-built CUE sheet model */
+    g_object_unref(self->priv->cue_sheet);
+    self->priv->cue_sheet = NULL;
+
+    cdemu_device_write_sense(self, ILLEGAL_REQUEST, INVALID_FIELD_IN_PARAMETER_LIST);
+    return FALSE;
 }
 
 static gint cdemu_device_sao_recording_get_next_writable_address (CdemuDevice *self)

@@ -86,6 +86,7 @@ static gboolean cdemu_device_load_disc_private (CdemuDevice *self, gchar **filen
 
     /* Signal event */
     self->priv->media_event = MEDIA_EVENT_NEW_MEDIA;
+    self->priv->media_event_no_unit_attention = FALSE;
 
     /* Send notification */
     g_signal_emit_by_name(self, "status-changed", NULL);
@@ -341,6 +342,7 @@ static gboolean cdemu_device_create_blank_disc_private (CdemuDevice *self, const
 
     /* Signal event */
     self->priv->media_event = MEDIA_EVENT_NEW_MEDIA;
+    self->priv->media_event_no_unit_attention = FALSE;
 
     /* Send notification */
     g_signal_emit_by_name(self, "status-changed", NULL);
